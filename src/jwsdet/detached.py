@@ -21,7 +21,8 @@ def b64u_decode(value):
     """Decode unpadded base64url with no characters outside the alphabet."""
     if not isinstance(value, str) or not value:
         raise ValueError("invalid base64url value")
-    value = value.rstrip("=")
+    if any(char not in _B64_CHARS for char in value):
+        raise ValueError("invalid base64url value")
     if len(value) % 4 == 1:
         raise ValueError("invalid base64url value")
     padded = value + "=" * (-len(value) % 4)
@@ -55,17 +56,23 @@ def decode_header(protected_b64):
     except UnicodeDecodeError as exc:
         raise ValueError("invalid header encoding") from exc
     try:
-        header = json.loads(text)
+        header = json.loads(text, object_pairs_hook=_no_duplicates)
     except ValueError as exc:
         raise ValueError("invalid header") from exc
     if not isinstance(header, dict):
         raise ValueError("invalid header")
+    if header.get("alg") not in _ALGORITHMS:
+        raise ValueError("unsupported algorithm")
     crit = header.get("crit", [])
     if not isinstance(crit, list) or not all(isinstance(item, str) for item in crit):
         raise ValueError("invalid crit header")
+    if set(crit) - {"b64"}:
+        raise ValueError("unsupported critical header")
     b64 = header.get("b64", True)
     if not isinstance(b64, bool):
         raise ValueError("invalid b64 header")
+    if b64 is False and "b64" not in crit:
+        raise ValueError("b64 must be critical")
     return header
 
 
@@ -74,9 +81,9 @@ def parse_compact(token):
     if not isinstance(token, str):
         raise ValueError("invalid JWS")
     parts = token.split(".")
-    if len(parts) < 3:
+    if len(parts) != 3:
         raise ValueError("invalid JWS")
-    protected, payload, signature = parts[:3]
+    protected, payload, signature = parts
     return {
         "protected_b64": protected,
         "payload_b64": payload,
@@ -90,7 +97,10 @@ def signing_input(protected_b64, payload, b64=True):
         raise ValueError("invalid protected header")
     if not isinstance(payload, (bytes, bytearray)):
         raise ValueError("invalid payload")
-    body = b64u_encode(bytes(payload)).encode("ascii")
+    if b64:
+        body = b64u_encode(bytes(payload)).encode("ascii")
+    else:
+        body = bytes(payload)
     return protected_b64.encode("ascii") + b"." + body
 
 
@@ -99,6 +109,8 @@ def verify(token, key, payload):
     if not isinstance(key, (bytes, bytearray)):
         raise ValueError("invalid key")
     parsed = parse_compact(token)
+    if parsed["payload_b64"]:
+        raise ValueError("detached JWS must carry an empty payload segment")
     header = decode_header(parsed["protected_b64"])
     b64 = header.get("b64", True)
     digest = _ALGORITHMS[header["alg"]]
@@ -108,6 +120,8 @@ def verify(token, key, payload):
         signing_input(parsed["protected_b64"], payload, b64),
         digest,
     ).digest()
-    if not hmac.compare_digest(signature, expected[: len(signature)]):
+    if len(signature) != len(expected):
+        raise ValueError("invalid signature length")
+    if not hmac.compare_digest(signature, expected):
         raise ValueError("signature verification failed")
     return header
